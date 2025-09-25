@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -168,8 +169,43 @@ func (p *Proxy) ProxyTCP(
 	// Parse the destination into a netip.AddrPort
 	dest, err := netip.ParseAddrPort(req.Dest)
 	if err != nil {
-		logRequestError(&logger, err)
-		return err
+		// If parsing as IP:port fails, it might be a hostname:port
+		// Try to resolve the hostname first
+		host, port, splitErr := net.SplitHostPort(req.Dest)
+		if splitErr != nil {
+			logRequestError(&logger, errors.Wrap(err, "invalid destination format"))
+			return errors.Wrap(err, "invalid destination format")
+		}
+
+		// Resolve the hostname to an IP address
+		ips, lookupErr := net.LookupHost(host)
+		if lookupErr != nil {
+			logRequestError(&logger, errors.Wrapf(lookupErr, "failed to resolve hostname %s", host))
+			return errors.Wrapf(lookupErr, "failed to resolve hostname %s", host)
+		}
+
+		if len(ips) == 0 {
+			err := fmt.Errorf("no IP addresses found for hostname %s", host)
+			logRequestError(&logger, err)
+			return err
+		}
+
+		// Use the first resolved IP address
+		portNum, parseErr := strconv.Atoi(port)
+		if parseErr != nil {
+			logRequestError(&logger, errors.Wrapf(parseErr, "invalid port number %s", port))
+			return errors.Wrapf(parseErr, "invalid port number %s", port)
+		}
+
+		// Parse the resolved IP address
+		addr, addrErr := netip.ParseAddr(ips[0])
+		if addrErr != nil {
+			logRequestError(&logger, errors.Wrapf(addrErr, "failed to parse resolved IP %s", ips[0]))
+			return errors.Wrapf(addrErr, "failed to parse resolved IP %s", ips[0])
+		}
+
+		dest = netip.AddrPortFrom(addr, uint16(portNum))
+		logger.Debug().Msgf("Resolved hostname %s to %s", host, dest.String())
 	}
 
 	if err := p.proxyTCPStream(tracedCtx, conn, dest, p.originDialer, &logger); err != nil {
